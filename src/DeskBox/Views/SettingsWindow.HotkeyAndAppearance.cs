@@ -141,6 +141,12 @@ public sealed partial class SettingsWindow
                 // The chord is the hardware Copilot key's gesture — without
                 // that key the preset registers fine but can never fire.
                 _localizationService.T("Settings.GlobalHotkey.Preset.CopilotKey.Tooltip")),
+            new(
+                GlobalHotkeyService.FormatActivation(GlobalHotkeyService.Mouse4Activation, _localizationService),
+                GlobalHotkeyService.Mouse4Activation),
+            new(
+                GlobalHotkeyService.FormatActivation(GlobalHotkeyService.Mouse5Activation, _localizationService),
+                GlobalHotkeyService.Mouse5Activation),
         ];
 
         var dialog = new HotkeyRecorderDialog(

@@ -337,6 +337,11 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
         GlobalHotkeyActivation current,
         bool doubleTapEnabled)
     {
+        if (current.IsMouseSideButton)
+        {
+            return current;
+        }
+
         if (doubleTapEnabled)
         {
             return current.Kind switch
@@ -528,7 +533,7 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
 
     private int FindPresetIndex(GlobalHotkeyActivation? activation)
     {
-        if (activation is not { } selected || !GlobalHotkeyService.IsValidActivation(selected))
+        if (activation is not { } selected || !IsSelectableActivation(selected))
         {
             return -1;
         }
@@ -560,7 +565,7 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
 
         if (_selectedActivation is { } activation)
         {
-            if (!GlobalHotkeyService.IsValidActivation(activation))
+            if (!IsSelectableActivation(activation))
             {
                 if (activation.Kind == HotkeyActivationKind.Chord &&
                     activation.Gesture.VirtualKey <= 0 &&
@@ -595,6 +600,7 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
         WarningInfoBar.Message = warning ?? string.Empty;
         WarningInfoBar.IsOpen = warning is not null;
         IsPrimaryButtonEnabled = canSave && !_isApplying;
+        DoubleTapToggle.IsEnabled = _selectedActivation?.IsMouseSideButton != true;
 
         KeyVisualState visualState = error is not null
             ? KeyVisualState.Error
@@ -683,8 +689,10 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
             : null;
     }
 
-    private static bool IsSelectableActivation(GlobalHotkeyActivation activation)
+    private bool IsSelectableActivation(GlobalHotkeyActivation activation)
     {
-        return GlobalHotkeyService.IsValidActivation(activation);
+        return RecorderScope == Scope.Global
+            ? GlobalHotkeyService.IsValidGlobalActivation(activation)
+            : GlobalHotkeyService.IsValidActivation(activation);
     }
 }

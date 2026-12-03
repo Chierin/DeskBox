@@ -7,7 +7,7 @@ using DeskBox.Platform;
 namespace DeskBox.Services;
 
 /// <summary>
-/// Installs the opt-in system-key hook on a dedicated message-pump thread.
+/// Installs an opt-in keyboard or mouse hook on a dedicated message-pump thread.
 /// The callback only updates a small state machine and posts a window message;
 /// all DeskBox work remains on the normal UI dispatch path.
 /// </summary>
@@ -24,6 +24,8 @@ internal sealed class ReservedHotkeyHookService : IDisposable
     private readonly object _sync = new();
     private readonly object _stateSync = new();
     private readonly Win32Helper.LowLevelKeyboardProc _keyboardHookProc;
+    private readonly Win32Helper.LowLevelMouseProc _mouseHookProc;
+    private readonly MouseSideButtonHotkeyStateMachine _mouseSideButtonStateMachine = new();
     private WinSpaceHotkeyStateMachine _modifierSpaceStateMachine = new();
     private readonly WindowsTapHotkeyStateMachine _windowsTapStateMachine = new();
     private readonly DoubleControlHotkeyStateMachine _doubleControlStateMachine = new();
@@ -36,6 +38,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
     private IntPtr _hookHandle;
     private IntPtr _notificationWindow;
     private uint _notificationMessage;
+    private UIntPtr _notificationCookie;
     private int _startupError;
     private int _lastErrorCode;
     private long _triggerCount;
@@ -52,6 +55,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
     public ReservedHotkeyHookService()
     {
         _keyboardHookProc = KeyboardHookProc;
+        _mouseHookProc = MouseHookProc;
     }
 
     public bool IsActive
@@ -106,8 +110,8 @@ internal sealed class ReservedHotkeyHookService : IDisposable
     internal long LastCallbackTicks => Volatile.Read(ref _lastCallbackTicks);
 
     /// <summary>
-    /// Injects a tagged synthetic key press and waits briefly for the hook to
-    /// echo it. True when any callback ran within the window; false means the
+    /// Sends a tagged keyboard or zero-delta mouse event and waits briefly
+    /// for the hook to echo it. True when any callback ran within the window; false means the
     /// callback path is dead (silently removed or starved) or input could not
     /// even be injected.
     /// </summary>
@@ -120,10 +124,20 @@ internal sealed class ReservedHotkeyHookService : IDisposable
 
         Interlocked.Increment(ref _probeCount);
         long before = Volatile.Read(ref _lastCallbackTicks);
-        if (!Win32Helper.TrySendTaggedKeyPress(
+        bool useMouseProbe;
+        lock (_stateSync)
+        {
+            useMouseProbe = IsMouseMode(_mode);
+        }
+
+        int injectError;
+        bool sent = useMouseProbe
+            ? Win32Helper.TrySendZeroDeltaMouseMovePulse(InjectedEventTag, out injectError)
+            : Win32Helper.TrySendTaggedKeyPress(
                 InternalMaskVirtualKey,
                 InjectedEventTag,
-                out int injectError))
+                out injectError);
+        if (!sent)
         {
             Volatile.Write(ref _lastErrorCode, injectError);
             Interlocked.Increment(ref _probeFailureCount);
@@ -158,7 +172,8 @@ internal sealed class ReservedHotkeyHookService : IDisposable
         IntPtr notificationWindow,
         uint notificationMessage,
         ReservedHotkeyMode mode,
-        out int errorCode)
+        out int errorCode,
+        UIntPtr notificationCookie = default)
     {
         errorCode = 0;
         if (notificationWindow == IntPtr.Zero || !Win32Helper.IsWindow(notificationWindow))
@@ -190,11 +205,12 @@ internal sealed class ReservedHotkeyHookService : IDisposable
 
             _notificationWindow = notificationWindow;
             _notificationMessage = notificationMessage;
+            _notificationCookie = notificationCookie;
             _startupError = 0;
             Volatile.Write(ref _lastErrorCode, 0);
             ConfigureStateMachine(mode);
             generation = ++_lifecycleGeneration;
-            thread = new Thread(() => HookThreadMain(ready, generation))
+            thread = new Thread(() => HookThreadMain(ready, generation, mode))
             {
                 IsBackground = true,
                 Name = "DeskBox.ReservedHotkeyHook"
@@ -242,6 +258,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
             // longer than expected to leave its message pump.
             _notificationWindow = IntPtr.Zero;
             _notificationMessage = 0;
+            _notificationCookie = UIntPtr.Zero;
         }
 
         if (thread is null)
@@ -300,6 +317,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
                 _hookHandle = IntPtr.Zero;
                 _notificationWindow = IntPtr.Zero;
                 _notificationMessage = 0;
+                _notificationCookie = UIntPtr.Zero;
             }
         }
 
@@ -321,13 +339,13 @@ internal sealed class ReservedHotkeyHookService : IDisposable
         Stop();
     }
 
-    private void HookThreadMain(TaskCompletionSource<bool> ready, long generation)
+    private void HookThreadMain(TaskCompletionSource<bool> ready, long generation, ReservedHotkeyMode mode)
     {
         IntPtr installedHook = IntPtr.Zero;
         try
         {
-            // Same rationale as the desktop double-click hook thread: the LL
-            // keyboard callback is delivered as a message here, and a thread
+            // Same rationale as the desktop double-click hook thread: the
+            // low-level callback is delivered as a message here, and a thread
             // that misses LowLevelHooksTimeout (capped at 1000ms) gets its
             // hook silently removed. AboveNormal rides out CPU pressure
             // without touching time-critical scheduling.
@@ -349,11 +367,10 @@ internal sealed class ReservedHotkeyHookService : IDisposable
                 0,
                 Win32Helper.PM_NOREMOVE);
 
-            installedHook = Win32Helper.SetWindowsHookEx(
-                Win32Helper.WH_KEYBOARD_LL,
-                _keyboardHookProc,
-                Win32Helper.GetModuleHandle(null),
-                0);
+            IntPtr moduleHandle = Win32Helper.GetModuleHandle(null);
+            installedHook = IsMouseMode(mode)
+                ? Win32Helper.SetWindowsMouseHookEx(Win32Helper.WH_MOUSE_LL, _mouseHookProc, moduleHandle, 0)
+                : Win32Helper.SetWindowsHookEx(Win32Helper.WH_KEYBOARD_LL, _keyboardHookProc, moduleHandle, 0);
             int startupError = installedHook == IntPtr.Zero
                 ? Marshal.GetLastWin32Error()
                 : 0;
@@ -419,6 +436,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
                     Volatile.Write(ref _hookHandle, IntPtr.Zero);
                     _notificationWindow = IntPtr.Zero;
                     _notificationMessage = 0;
+                    _notificationCookie = UIntPtr.Zero;
                 }
             }
 
@@ -428,6 +446,72 @@ internal sealed class ReservedHotkeyHookService : IDisposable
             }
 
             ready.TrySetResult(true);
+        }
+    }
+
+    private static bool IsMouseMode(ReservedHotkeyMode mode) =>
+        mode is ReservedHotkeyMode.Mouse4 or ReservedHotkeyMode.Mouse5;
+
+    private unsafe IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        Volatile.Write(ref _lastCallbackTicks, Environment.TickCount64);
+        IntPtr hookHandle = Volatile.Read(ref _hookHandle);
+
+        if (nCode == 0 && lParam != IntPtr.Zero &&
+            (wParam == Win32Helper.WM_XBUTTONDOWN || wParam == Win32Helper.WM_XBUTTONUP))
+        {
+            try
+            {
+                ref readonly Win32Helper.MSLLHOOKSTRUCT data = ref *(Win32Helper.MSLLHOOKSTRUCT*)lParam;
+                if (TryHandleMouseSideButton((uint)wParam, data.mouseData, data.flags))
+                {
+                    return (IntPtr)1;
+                }
+            }
+            catch
+            {
+                // A failed hook callback must leave Windows input available.
+            }
+        }
+
+        return Win32Helper.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+    }
+
+    private bool TryHandleMouseSideButton(uint message, uint mouseData, uint flags)
+    {
+        // Keep posting and suppression in the same registration. Stop clears
+        // the destination before asking the hook thread to leave its pump.
+        lock (_sync)
+        {
+            if (_notificationWindow == IntPtr.Zero || _notificationMessage == 0)
+            {
+                return false;
+            }
+
+            lock (_stateSync)
+            {
+                uint selectedButton = _mode == ReservedHotkeyMode.Mouse4 ? 1u : 2u;
+                ReservedHotkeyEventDisposition disposition =
+                    _mouseSideButtonStateMachine.Process(message, mouseData, flags, selectedButton);
+                if (disposition == ReservedHotkeyEventDisposition.TriggerAndSuppress)
+                {
+                    if (!Win32Helper.PostMessage(
+                            _notificationWindow,
+                            _notificationMessage,
+                            _notificationCookie,
+                            IntPtr.Zero))
+                    {
+                        _mouseSideButtonStateMachine.CancelSuppression();
+                        Interlocked.Increment(ref _postFailureCount);
+                        RecordLastWin32Error();
+                        return false;
+                    }
+
+                    Interlocked.Increment(ref _triggerCount);
+                }
+
+                return disposition != ReservedHotkeyEventDisposition.PassThrough;
+            }
         }
     }
 
@@ -602,6 +686,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
             _doubleAltStateMachine.Reset();
             _doubleWindowsStateMachine.Reset();
             _doubleSpaceStateMachine.Reset();
+            _mouseSideButtonStateMachine.Reset();
         }
     }
 
@@ -616,6 +701,7 @@ internal sealed class ReservedHotkeyHookService : IDisposable
             _doubleAltStateMachine.Reset();
             _doubleWindowsStateMachine.Reset();
             _doubleSpaceStateMachine.Reset();
+            _mouseSideButtonStateMachine.Reset();
         }
     }
 

@@ -6,6 +6,31 @@ namespace DeskBox.Tests;
 
 public sealed class GlobalHotkeyGestureTests
 {
+    [Theory]
+    [InlineData(0x05, "Mouse 4", "Mouse4")]
+    [InlineData(0x06, "Mouse 5", "Mouse5")]
+    public void MouseSideButtons_UseTheGlobalMouseHookAndKeepTheirSavedIdentity(
+        int key, string displayName, string expectedMode)
+    {
+        GlobalHotkeyActivation activation = GlobalHotkeyService.NormalizeActivation(
+            (HotkeyActivationKind)4,
+            (int)HotkeyModifierKeys.None,
+            key);
+
+        Assert.Equal(4, (int)activation.Kind);
+        Assert.Equal(key, activation.Gesture.VirtualKey);
+        Assert.True(GlobalHotkeyService.IsValidGlobalActivation(activation));
+        Assert.False(GlobalHotkeyService.IsValidActivation(activation));
+        Assert.False(GlobalHotkeyService.UsesRegisterHotKeyChord(activation));
+        Assert.False(GlobalHotkeyService.TryResolveReservedHookMode(activation, out _));
+        Assert.True(GlobalHotkeyService.TryGetGlobalHookMode(activation, out ReservedHotkeyMode mode));
+        Assert.Equal(expectedMode, mode.ToString());
+        Assert.Equal(displayName, GlobalHotkeyService.FormatVirtualKey(key));
+        Assert.True(GlobalHotkeyService.DoActivationsConflict(activation, activation));
+        Assert.False(GlobalHotkeyService.DoActivationsConflict(activation, GlobalHotkeyActivation.FromChord(
+            new GlobalHotkeyGesture(HotkeyModifierKeys.None, (int)VirtualKey.F7))));
+    }
+
     [Fact]
     public void NormalizeGesture_PreservesWindowsModifier()
     {

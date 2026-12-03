@@ -4236,7 +4236,7 @@ settings.FocusClickedWidgetOnRaise = false;
             settings.Core.GlobalHotkeyActivationKind,
             settings.Core.GlobalHotkeyModifiers,
             settings.Core.GlobalHotkeyKey);
-        if (!GlobalHotkeyService.IsValidActivation(globalActivation))
+        if (!GlobalHotkeyService.IsValidGlobalActivation(globalActivation))
         {
             settings.GlobalHotkeyActivationKind = DefaultGlobalHotkeyActivationKind;
             settings.GlobalHotkeyModifiers = DefaultGlobalHotkeyModifiers;

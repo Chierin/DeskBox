@@ -28,7 +28,9 @@ internal enum ReservedHotkeyMode
     DoubleAlt,
     DoubleWindows,
     DoubleSpace,
-    WindowsTap
+    WindowsTap,
+    Mouse4,
+    Mouse5
 }
 
 /// <summary>

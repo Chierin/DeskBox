@@ -16,6 +16,8 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private const uint ModShift = 0x0004;
     private const uint ModWin = 0x0008;
     private const uint ModNoRepeat = 0x4000;
+    private const int XButton1VirtualKey = 0x05;
+    private const int XButton2VirtualKey = 0x06;
     private static readonly UIntPtr SubclassId = new(0x4442);
 
     // Hardware Copilot keys deliver Left Shift + Win + F23 on most keyboards,
@@ -29,6 +31,12 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             HotkeyModifierKeys.None,
             (int)VirtualKey.Space));
 
+    public static GlobalHotkeyActivation Mouse4Activation { get; } =
+        new(HotkeyActivationKind.MouseSideButton, new(HotkeyModifierKeys.None, XButton1VirtualKey));
+
+    public static GlobalHotkeyActivation Mouse5Activation { get; } =
+        new(HotkeyActivationKind.MouseSideButton, new(HotkeyModifierKeys.None, XButton2VirtualKey));
+
     private readonly SettingsService _settingsService;
     private readonly LocalizationService _localizationService;
     private readonly Func<Task> _invokeAsync;
@@ -39,6 +47,8 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private bool _isSubclassInstalled;
     private bool _isRegistered;
     private bool _usesReservedHook;
+    private uint _mouseRegistrationSequence;
+    private UIntPtr _activeHookNotificationCookie;
     private bool _suspendedForRecording;
     private long _receivedSequence;
     private long _invocationSequence;
@@ -161,7 +171,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
         }
 
         GlobalHotkeyActivation activation = CurrentActivation;
-        if (!IsValidActivation(activation))
+        if (!IsValidGlobalActivation(activation))
         {
             App.Log("[GlobalHotkey] RefreshRegistration skipped: invalid activation");
             LastError = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
@@ -185,7 +195,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             return;
         }
 
-        if (TryGetReservedHookMode(activation, out ReservedHotkeyMode reservedMode))
+        if (TryGetGlobalHookMode(activation, out ReservedHotkeyMode reservedMode))
         {
             if (IsReservedHookDisabledByEnvironment())
             {
@@ -201,13 +211,19 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
             bool hookStarted;
             int hookError;
+            // Posted input from a previous mouse registration can outlive its hook.
+            // Keyboard hook notifications keep their existing zero WPARAM.
+            UIntPtr notificationCookie = activation.IsMouseSideButton
+                ? new UIntPtr(++_mouseRegistrationSequence)
+                : UIntPtr.Zero;
             try
             {
                 hookStarted = _reservedHotkeyHook.TryStart(
                     _windowHandle,
                     WmReservedHotkey,
                     reservedMode,
-                    out hookError);
+                    out hookError,
+                    notificationCookie);
             }
             catch (Exception ex)
             {
@@ -220,6 +236,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             {
                 _isRegistered = true;
                 _usesReservedHook = true;
+                _activeHookNotificationCookie = notificationCookie;
                 if (!quiet)
                 {
                     App.Log(
@@ -275,7 +292,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             activation.Kind,
             (int)activation.Gesture.Modifiers,
             activation.Gesture.VirtualKey);
-        if (!IsValidActivation(activation))
+        if (!IsValidGlobalActivation(activation))
         {
             error = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
             return false;
@@ -573,9 +590,14 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
         GlobalHotkeyActivation first,
         GlobalHotkeyActivation second)
     {
-        if (!IsValidActivation(first) || !IsValidActivation(second))
+        if (!IsValidGlobalActivation(first) || !IsValidGlobalActivation(second))
         {
             return false;
+        }
+
+        if (first.IsMouseSideButton || second.IsMouseSideButton)
+        {
+            return first.Equals(second);
         }
 
         bool firstStandalone = TryGetStandaloneModifierKind(first, out HotkeyModifierKeys firstModifier, out _);
@@ -649,6 +671,13 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
         return DoActivationsConflict(activation, clipboardActivation);
     }
 
+    internal static bool IsValidGlobalActivation(GlobalHotkeyActivation activation) =>
+        activation.IsMouseSideButton
+            ? activation.Gesture is
+                { Modifiers: HotkeyModifierKeys.None, VirtualKey: XButton1VirtualKey or XButton2VirtualKey }
+            : IsValidActivation(activation);
+
+    // Search, Clipboard, and keyboard recording share this keyboard-only check.
     public static bool IsValidActivation(GlobalHotkeyActivation activation)
     {
         if (!Enum.IsDefined(activation.Kind))
@@ -782,16 +811,22 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             return IntPtr.Zero;
         }
 
-        if (message == WmReservedHotkey && _usesReservedHook)
+        if (message == WmReservedHotkey && _usesReservedHook && wParam == _activeHookNotificationCookie)
         {
-            QueueHotkeyInvocation("reserved-hook", releaseStandardModifiers: false);
+            QueueHotkeyInvocation(
+                wParam == UIntPtr.Zero ? "reserved-hook" : "mouse-side-button",
+                releaseStandardModifiers: false,
+                mouseRegistrationCookie: wParam);
             return IntPtr.Zero;
         }
 
         return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
     }
 
-    private void QueueHotkeyInvocation(string source, bool releaseStandardModifiers)
+    private void QueueHotkeyInvocation(
+        string source,
+        bool releaseStandardModifiers,
+        UIntPtr mouseRegistrationCookie = default)
     {
         long receivedId = Interlocked.Increment(ref _receivedSequence);
         GlobalHotkeyActivation currentActivation = CurrentActivation;
@@ -823,7 +858,11 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
         if (App.UiDispatcherQueue.TryEnqueue(() =>
             {
-                _ = InvokeHotkeyAsync(source);
+                if (mouseRegistrationCookie == UIntPtr.Zero ||
+                    mouseRegistrationCookie == _activeHookNotificationCookie)
+                {
+                    _ = InvokeHotkeyAsync(source);
+                }
             }))
         {
             return;
@@ -849,7 +888,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
             App.Log($"[GlobalHotkey] Invocation failed id={invocationId}: {ex}");
         }
 
-        if (_usesReservedHook)
+        if (_usesReservedHook && !CurrentActivation.IsMouseSideButton)
         {
             _ = ProbeWindowsTapStartMenuLeakAsync(invocationId);
         }
@@ -898,6 +937,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private void Unregister(bool quiet = false)
     {
         _doubleTapChordGate.Reset();
+        _activeHookNotificationCookie = UIntPtr.Zero;
 
         if (_usesReservedHook || _reservedHotkeyHook.IsActive)
         {
@@ -947,6 +987,19 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
         GlobalHotkeyActivation activation,
         out ReservedHotkeyMode mode)
     {
+        return TryGetReservedHookMode(activation, out mode);
+    }
+
+    internal static bool TryGetGlobalHookMode(GlobalHotkeyActivation activation, out ReservedHotkeyMode mode)
+    {
+        if (activation.IsMouseSideButton && IsValidGlobalActivation(activation))
+        {
+            mode = activation.Gesture.VirtualKey == XButton1VirtualKey
+                ? ReservedHotkeyMode.Mouse4
+                : ReservedHotkeyMode.Mouse5;
+            return true;
+        }
+
         return TryGetReservedHookMode(activation, out mode);
     }
 
@@ -1118,6 +1171,8 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
         return virtualKey switch
         {
+            XButton1VirtualKey => "Mouse 4",
+            XButton2VirtualKey => "Mouse 5",
             (int)VirtualKey.Space => "Space",
             (int)VirtualKey.Tab => "Tab",
             (int)VirtualKey.Insert => "Insert",

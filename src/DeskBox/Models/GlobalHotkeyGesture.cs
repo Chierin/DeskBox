@@ -19,13 +19,17 @@ public enum HotkeyActivationKind
     Chord = 0,
     DoubleControl = 1,
     WindowsTap = 2,
-    DoubleTap = 3
+    DoubleTap = 3,
+    MouseSideButton = 4
 }
 
 public readonly record struct GlobalHotkeyActivation(
     HotkeyActivationKind Kind,
     GlobalHotkeyGesture Gesture)
 {
+    [JsonIgnore]
+    public bool IsMouseSideButton => Kind == HotkeyActivationKind.MouseSideButton;
+
     [JsonIgnore]
     public bool IsDoubleTap => Kind is HotkeyActivationKind.DoubleControl or HotkeyActivationKind.DoubleTap;
 

@@ -1159,6 +1159,9 @@ public static partial class Win32Helper
     public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_MBUTTONDOWN = 0x0207;
     public const int WM_XBUTTONDOWN = 0x020B;
+    public const int WM_XBUTTONUP = 0x020C;
+    public const int LLMHF_INJECTED = 0x00000001;
+    public const int LLMHF_LOWER_IL_INJECTED = 0x00000002;
 
     // Window sizing / hit-test messages and codes (borderless window drag + resize).
     public const int WM_GETMINMAXINFO = 0x0024;
