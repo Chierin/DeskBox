@@ -691,7 +691,7 @@ public sealed partial class HotkeyRecorderDialog : ContentDialog
 
     private bool IsSelectableActivation(GlobalHotkeyActivation activation)
     {
-        return RecorderScope == Scope.Global
+        return RecorderScope is Scope.Global or Scope.Search
             ? GlobalHotkeyService.IsValidGlobalActivation(activation)
             : GlobalHotkeyService.IsValidActivation(activation);
     }

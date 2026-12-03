@@ -4284,7 +4284,7 @@ settings.FocusClickedWidgetOnRaise = false;
             settings.Search.SearchHotkeyActivationKind,
             settings.Search.SearchHotkeyModifiers,
             settings.Search.SearchHotkeyKey);
-        if (!GlobalHotkeyService.IsValidActivation(normalizedSearchActivation) ||
+        if (!GlobalHotkeyService.IsValidGlobalActivation(normalizedSearchActivation) ||
             (settings.Core.GlobalHotkeyEnabled &&
              GlobalHotkeyService.DoActivationsConflict(normalizedSearchActivation, normalizedGlobalActivation)))
         {

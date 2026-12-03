@@ -1409,7 +1409,13 @@ public sealed partial class SearchSettingsSection : UserControl
                 Localization.T("Settings.GlobalHotkey.Preset.WinSpace"),
                 GlobalHotkeyActivation.FromChord(new GlobalHotkeyGesture(
                     HotkeyModifierKeys.Windows,
-                    (int)VirtualKey.Space)))
+                    (int)VirtualKey.Space))),
+            new(
+                GlobalHotkeyService.FormatActivation(GlobalHotkeyService.Mouse4Activation, Localization),
+                GlobalHotkeyService.Mouse4Activation),
+            new(
+                GlobalHotkeyService.FormatActivation(GlobalHotkeyService.Mouse5Activation, Localization),
+                GlobalHotkeyService.Mouse5Activation)
         ];
 
         var dialog = new HotkeyRecorderDialog(

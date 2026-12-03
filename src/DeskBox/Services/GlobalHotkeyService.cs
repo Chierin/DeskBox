@@ -677,7 +677,7 @@ public sealed class GlobalHotkeyService : IDisposable, IHookHealthProbeTarget, I
                 { Modifiers: HotkeyModifierKeys.None, VirtualKey: XButton1VirtualKey or XButton2VirtualKey }
             : IsValidActivation(activation);
 
-    // Search, Clipboard, and keyboard recording share this keyboard-only check.
+    // Clipboard and the keyboard cases of global activation use this check.
     public static bool IsValidActivation(GlobalHotkeyActivation activation)
     {
         if (!Enum.IsDefined(activation.Kind))

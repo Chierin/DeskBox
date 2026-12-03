@@ -10,8 +10,8 @@ namespace DeskBox.Services;
 /// <summary>
 /// Manages the global hotkey for invoking the search popup. Ordinary gestures
 /// use the standard Win32 RegisterHotKey + WM_HOTKEY mechanism; system-reserved
-/// and modifier-tap activations ride the reserved low-level hook, matching how
-/// the main hotkey handles reserved gestures.
+/// and modifier-tap activations use the reserved low-level hook, which also
+/// handles native mouse side-button input.
 /// </summary>
 public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, IHookRegistrationMaintenanceTarget, ISearchHotkeyController
 {
@@ -34,6 +34,8 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private bool _isSubclassInstalled;
     private bool _isRegistered;
     private bool _usesReservedHook;
+    private uint _mouseRegistrationSequence;
+    private UIntPtr _activeHookNotificationCookie;
     private bool _isInvoking;
     private volatile bool _pendingInvoke;
     private bool _suspendedForRecording;
@@ -138,7 +140,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         }
 
         GlobalHotkeyActivation activation = CurrentActivation;
-        if (!GlobalHotkeyService.IsValidActivation(activation))
+        if (!GlobalHotkeyService.IsValidGlobalActivation(activation))
         {
             LastError = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
             return;
@@ -153,7 +155,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
         if (TryGetReservedSearchHookMode(activation, out ReservedHotkeyMode reservedMode))
         {
-            ApplyReservedHookMode(reservedMode, quiet);
+            ApplyReservedHookMode(activation, reservedMode, quiet);
             return;
         }
 
@@ -183,10 +185,13 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
             return true;
         }
 
-        return GlobalHotkeyService.TryResolveReservedHookMode(activation, out mode);
+        return GlobalHotkeyService.TryGetGlobalHookMode(activation, out mode);
     }
 
-    private void ApplyReservedHookMode(ReservedHotkeyMode reservedMode, bool quiet)
+    private void ApplyReservedHookMode(
+        GlobalHotkeyActivation activation,
+        ReservedHotkeyMode reservedMode,
+        bool quiet)
     {
         if (IsReservedHookDisabledByEnvironment())
         {
@@ -197,13 +202,18 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
         bool hookStarted;
         int hookError;
+        // Ignore posted mouse events from earlier registrations.
+        UIntPtr notificationCookie = activation.IsMouseSideButton
+            ? new UIntPtr(++_mouseRegistrationSequence)
+            : UIntPtr.Zero;
         try
         {
             hookStarted = _reservedHotkeyHook.TryStart(
                 _windowHandle,
                 WmReservedSearchHotkey,
                 reservedMode,
-                out hookError);
+                out hookError,
+                notificationCookie);
         }
         catch (Exception ex)
         {
@@ -216,6 +226,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         {
             _isRegistered = true;
             _usesReservedHook = true;
+            _activeHookNotificationCookie = notificationCookie;
             if (!quiet)
             {
                 App.Log($"[SearchHotkey] Registered reserved gesture={CurrentGestureText} mode=hook");
@@ -292,7 +303,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
             activation.Kind,
             (int)activation.Gesture.Modifiers,
             activation.Gesture.VirtualKey);
-        if (!GlobalHotkeyService.IsValidActivation(activation))
+        if (!GlobalHotkeyService.IsValidGlobalActivation(activation))
         {
             error = _localizationService.T("Settings.GlobalHotkey.Status.Invalid");
             return false;
@@ -461,8 +472,8 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     /// <summary>
     /// True when the activation rides the plain RegisterHotKey path (the one the
-    /// watchdog heartbeat keeps alive); reserved system chords and modifier-tap
-    /// modes ride the low-level hook that the liveness probe covers instead.
+    /// watchdog heartbeat keeps alive). The liveness probe covers the low-level
+    /// hook used for reserved chords, modifier taps, and mouse side buttons.
     /// </summary>
     internal static bool UsesRegisterHotKeyChord(GlobalHotkeyActivation activation)
     {
@@ -477,9 +488,11 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
     private IntPtr WindowSubclassProc(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
     {
-        if (message == WmReservedSearchHotkey && _usesReservedHook)
+        if (message == WmReservedSearchHotkey &&
+            _usesReservedHook &&
+            wParam == _activeHookNotificationCookie)
         {
-            QueueHotkeyInvocation(releaseStandardModifiers: false);
+            QueueHotkeyInvocation(releaseStandardModifiers: false, mouseRegistrationCookie: wParam);
             return IntPtr.Zero;
         }
 
@@ -493,7 +506,9 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
         return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
     }
 
-    private void QueueHotkeyInvocation(bool releaseStandardModifiers)
+    private void QueueHotkeyInvocation(
+        bool releaseStandardModifiers,
+        UIntPtr mouseRegistrationCookie = default)
     {
         long receivedId = Interlocked.Increment(ref _receivedSequence);
         GlobalHotkeyActivation currentActivation = CurrentActivation;
@@ -518,7 +533,11 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
 
         if (App.UiDispatcherQueue.TryEnqueue(() =>
         {
-            _ = InvokeAsync();
+            if (mouseRegistrationCookie == UIntPtr.Zero ||
+                mouseRegistrationCookie == _activeHookNotificationCookie)
+            {
+                _ = InvokeAsync();
+            }
         }))
         {
             return;
@@ -566,6 +585,7 @@ public sealed class SearchHotkeyService : IDisposable, IHookHealthProbeTarget, I
     private void Unregister()
     {
         _doubleTapChordGate.Reset();
+        _activeHookNotificationCookie = UIntPtr.Zero;
 
         if (_usesReservedHook || _reservedHotkeyHook.IsActive)
         {
